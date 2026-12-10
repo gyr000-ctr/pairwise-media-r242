@@ -276,7 +276,132 @@ pub fn baseline(data: &[u8]) -> Result<Report, Code> {
 
 // ---- 待实现 ----
 
-/// 逐帧按路统计置位数并折算合计；错误码见 Code，标记帧与残头按跳过型计数。
+/// 帧头长度（字个数 / 标志 / 缩放各 4 + 8 字节）。
+const HEADER_LEN: usize = 16;
+/// 一个定长字的字节数。
+const WORD_LEN: usize = 8;
+/// 路数只可能是 1/2/4/8，均为 2 的幂，故帧内字序号到路号的映射
+/// `w % lanes` 等价于 `w & (lanes - 1)`。
+const LANE_SLOTS: usize = 8;
+
+/// 以小端序读取载荷中第 `w` 个 8 字节定长字（`w` 是字序号，不是字节偏移）。
+#[inline(always)]
+fn load_word(body: &[u8], w: usize) -> u64 {
+    let base = w * WORD_LEN;
+    u64::from_le_bytes(
+        body[base..base + WORD_LEN]
+            .try_into()
+            .expect("载荷长度已按 words*8 校验"),
+    )
+}
+
+/// 统计一帧载荷中每个字的置位数，并按帧内交织规则并入 `lanes_acc`。
+///
+/// 帧内第 `w` 个字属于第 `w % L` 路（与 `baseline` 完全一致，路号每帧从 0
+/// 重新开始）。`L` 是编译期常量，四个合法路数各单态化一份；内层按 8 个字
+/// 一组展开，每组的 8 个置位计数分别累加到 8 个栈上槽位，避免逐字索引与
+/// 临时表。整个函数只有栈访问，不发生任何堆分配。
+///
+/// 返回本帧置位总数（各路线之和）。
+#[inline(always)]
+fn count_frame<const L: usize>(body: &[u8], words: usize, lanes_acc: &mut [u64; LANE_SLOTS]) -> u64 {
+    let mask = L - 1;
+    let mut local = [0u64; LANE_SLOTS];
+
+    // 8 字一组：组内第 j 个字的字序号为 chunk + j，而 chunk 是 8 的倍数，
+    // 所以它的路号就是 `j & mask`；j 为编译期展开常量，槽位下标也是常量。
+    let mut i = 0usize;
+    while i + 8 <= words {
+        for j in 0..8usize {
+            local[j & mask] += load_word(body, i + j).count_ones() as u64;
+        }
+        i += 8;
+    }
+    // 不足 8 字的尾段，逐字收尾。
+    while i < words {
+        local[i & mask] += load_word(body, i).count_ones() as u64;
+        i += 1;
+    }
+
+    let mut frame_ones = 0u64;
+    let mut l = 0usize;
+    while l < L {
+        lanes_acc[l] += local[l];
+        frame_ones += local[l];
+        l += 1;
+    }
+    frame_ones
+}
+
+/// 按帧连续推进的字位计数与加权汇总。
+///
+/// 推进规则与只读参照 `baseline` 逐项相同：
+/// - 剩余不足 16 字节：计一个残头（`tails`）并结束，整段残头忽略；
+/// - 16 字节帧头先经 [`read_header`] 校验 40001/40002/40003（顺序一致）；
+/// - 路数为 0 是标记帧：字数非 0（即携带载荷）报 40004，否则计 `markers`
+///   并仅前进 16 字节；
+/// - 合法数据帧校验载荷长度，不足报 40004；随后统计、按帧做一次 Kahan 折算，
+///   前进 `16 + words*8` 字节。
+///
+/// 所有中间量（8 路累计、Kahan 和与补偿）都在栈上且只随帧推进累积，帧间
+/// 不分配、不残留每字/每帧临时表；函数是输入的纯函数，可被任意线程并发调用，
+/// 坏输入返回错误后调用方仍可对新数据再次调用。
 pub fn bitcount(data: &[u8]) -> Result<Report, Code> {
-    todo!()
+    let mut rep = Report::empty();
+    let mut lanes = [0u64; LANE_SLOTS];
+    let mut total = 0.0f64;
+    let mut comp = 0.0f64;
+
+    let len = data.len();
+    let mut off = 0usize;
+    while off < len {
+        // 跳过型残头：不足 16 字节，整段忽略并结束本次推进。
+        if len - off < HEADER_LEN {
+            rep.tails += 1;
+            break;
+        }
+
+        // 致命型校验：字数上限 / 路数合法 / 标志保留位，错误编号与顺序同参照。
+        let (words, lane_count, scale) = read_header(data, off)?;
+
+        // 跳过型标记帧；标记帧携带载荷（声明字数非 0）为致命 40004。
+        if lane_count == 0 {
+            if words != 0 {
+                return Err(Code::PayloadShort);
+            }
+            rep.markers += 1;
+            off += HEADER_LEN;
+            continue;
+        }
+
+        // 载荷长度校验（words 已被限制在 MAX_WORDS 内，words*8 不溢出）。
+        let need = words * WORD_LEN;
+        if len - off - HEADER_LEN < need {
+            return Err(Code::PayloadShort);
+        }
+        let body = &data[off + HEADER_LEN..off + HEADER_LEN + need];
+
+        rep.frames += 1;
+        rep.words += words as u64;
+
+        // 直接对机器字做硬件/软件置位计数并按路交织归并，不再逐位摊表。
+        let frame_ones = match lane_count {
+            1 => count_frame::<1>(body, words, &mut lanes),
+            2 => count_frame::<2>(body, words, &mut lanes),
+            4 => count_frame::<4>(body, words, &mut lanes),
+            8 => count_frame::<8>(body, words, &mut lanes),
+            // read_header 已保证 lane_count ∈ {0,1,2,4,8}，走到这里不可能。
+            _ => unreachable!("read_header 已校验路数"),
+        };
+        rep.ones += frame_ones;
+
+        // 与参照完全相同的逐帧 Kahan 折叠：每帧一项 frame_ones * scale。
+        kahan(&mut total, &mut comp, frame_ones as f64 * scale);
+
+        off += HEADER_LEN + need;
+    }
+
+    rep.digest = fold_lanes(&lanes);
+    rep.total = total + comp;
+    Ok(rep)
 }
